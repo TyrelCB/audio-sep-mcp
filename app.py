@@ -2,6 +2,7 @@
 Gradio UI for audio source separation via MelBandRoFormer ComfyUI backend.
 """
 
+import json
 import os
 import time
 import uuid
@@ -9,20 +10,62 @@ import requests
 import gradio as gr
 from pathlib import Path
 
-from mcp_server import _build_prompt
-
 COMFYUI_URL = os.environ.get("COMFYUI_URL", "http://localhost:8188")
 OUTPUT_DIR = Path(os.environ.get("AUDIOSEP_OUTPUT_DIR", str(Path.home() / "Documents" / "audio-sep-output" / "gradio")))
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+WORKFLOW_PATH = os.environ.get(
+    "AUDIOSEP_WORKFLOW_PATH",
+    str(Path.home() / "ComfyUI" / "user" / "default" / "workflows" / "hermes_known_good" / "melband_roformer_vocals_instruments_preview.json"),
+)
 
 job_history = {}
 
 
-def get_comfyui_client():
-    return {"base_url": COMFYUI_URL}
+def _build_prompt(audio_filename: str, model_name: str = "MelBandRoformer_fp16.safetensors") -> dict:
+    with open(WORKFLOW_PATH) as f:
+        workflow = json.load(f)
+    nodes = {}
+    for node in workflow["nodes"]:
+        nid = str(node["id"])
+        nodes[nid] = {"class_type": node["type"], "inputs": {},
+                       "wv": node.get("widgets_values", [])}
+    links = {}
+    for l in workflow.get("links", []):
+        links[l[0]] = (str(l[1]), l[2])
+    for nid, node in nodes.items():
+        orig = next((n for n in workflow["nodes"] if str(n["id"]) == nid), None)
+        if not orig:
+            continue
+        for inp in orig.get("inputs", []):
+            name = inp["name"]
+            link_id = inp.get("link")
+            if link_id is not None:
+                parent = links.get(link_id)
+                if parent:
+                    node["inputs"][name] = [parent[0], parent[1]]
+        wv = node["wv"]
+        if wv:
+            widget_inputs = [i["name"] for i in orig.get("inputs", []) if i.get("link") is None]
+            for i, val in enumerate(wv):
+                if i < len(widget_inputs) and val is not None:
+                    nm = widget_inputs[i]
+                    if nm not in node["inputs"]:
+                        node["inputs"][nm] = val
+    for nid, node in nodes.items():
+        if node["class_type"] == "LoadAudio":
+            node["inputs"] = {"audio": audio_filename}
+        elif "ModelLoader" in node["class_type"]:
+            node["inputs"]["model_name"] = model_name
+    return {nid: {"class_type": v["class_type"], "inputs": v["inputs"]}
+            for nid, v in nodes.items()}
 
 
-def health_check():
+def health_check() -> str:
+    """Check whether the ComfyUI backend is reachable.
+
+    Returns:
+        str: Health status message including ComfyUI's Python version and OS.
+    """
     try:
         resp = requests.get(f"{COMFYUI_URL}/system_stats", timeout=5)
         if resp.ok:
@@ -34,7 +77,15 @@ def health_check():
 
 
 def separate_audio(audio_file: str, model_name: str = "MelBandRoformer_fp16.safetensors") -> tuple:
-    """Separate vocals and instruments from audio via ComfyUI."""
+    """Separate vocals and instruments from an audio file using ComfyUI MelBandRoFormer.
+
+    Args:
+        audio_file (str): Path to the input audio file (wav, mp3, flac, etc).
+        model_name (str): MelBandRoFormer model checkpoint to use.
+
+    Returns:
+        tuple: (vocals_path, instruments_path, status_message)
+    """
     if audio_file is None:
         return None, None, "Please upload an audio file."
 
@@ -174,11 +225,18 @@ with gr.Blocks(title="Audio Source Separation") as demo:
         fn=separate_audio,
         inputs=[audio_input, model_dropdown],
         outputs=[vocals_out, instruments_out, status],
+        api_name="separate_audio",
     )
 
     health_btn = gr.Button("Check ComfyUI Status")
     health_out = gr.Textbox(label="Health", interactive=False)
-    health_btn.click(fn=health_check, outputs=health_out)
+    health_btn.click(fn=health_check, outputs=health_out, api_name="health_check")
 
 if __name__ == "__main__":
-    demo.launch(server_name="0.0.0.0", server_port=8767)
+    demo.launch(
+        server_name="0.0.0.0",
+        server_port=8767,
+        allowed_paths=[str(OUTPUT_DIR)],
+        mcp_server=True,
+        pwa=True,
+    )
